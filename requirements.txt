@@ -5,3 +5,6 @@ customtkinter>=5.2
 yt-dlp>=2024.1.1
 # 自带的 ffmpeg 二进制：PATH 里没有 ffmpeg 时由程序直接用它，省掉手动安装
 imageio-ffmpeg>=0.5
+# 本地中文检测、识别模型（PP-OCRv3）
+rapidocr-onnxruntime==1.2.3
+onnxruntime>=1.17

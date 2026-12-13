@@ -12,7 +12,7 @@
     * 可设置「导出文件夹」（自动记忆），一键「打开文件夹」
     * 字幕区域全自动识别（多帧统计 + 时变分析），不再需要手填边距；
       并提供可视化预览窗口，拖滑块即可微调
-    * 去重基于字幕文字的白色字形掩码，重复台词不再出现、不同台词不再漏
+    * 按本地 OCR 识别的相邻台词去重，保留原视频帧
     * 首帧整图 / 分隔线 / 横向裁切 / 文件名 / Cookies / 完成后打开图片 均可配置
     * 自适应高 DPI 缩放，小屏也能完整显示
 """
@@ -744,7 +744,8 @@ class App(ctk.CTk):
     def _preview_worker(self, cfg):
         try:
             key = f"{cfg['url']}|{cfg['start']}|{cfg['end']}"
-            if self.video_key != key or not (self.video_path and os.path.exists(self.video_path)):
+            if (self.video_key != key or self.region is None
+                    or not (self.video_path and os.path.isfile(self.video_path))):
                 work = sc.cache_dir_for(cfg["url"], cfg["start"], cfg["end"])
                 self.video_path = sc.download_segment(cfg["url"], cfg["start"], cfg["end"], work,
                                                       log=self.log_threadsafe,

@@ -229,7 +229,7 @@ set "SYS_PY=%~1"
 exit /b 0
 
 :probe_deps
-"%~1" -B -c "import importlib,sys;mods=('cv2','numpy','PIL','customtkinter','yt_dlp');bad=[];exec('for name in mods:\n try: importlib.import_module(name);print(name+\": 已具备，跳过\")\n except Exception as e: bad.append(name);print(name+\": 缺或不可用 - \"+str(e))');sys.exit(bool(bad))"
+"%~1" -B -c "import importlib,sys;mods=('cv2','numpy','PIL','customtkinter','yt_dlp','onnxruntime','rapidocr_onnxruntime');bad=[];exec('for name in mods:\n try: importlib.import_module(name);print(name+\": 已具备，跳过\")\n except Exception as e: bad.append(name);print(name+\": 缺或不可用 - \"+str(e))');from importlib.metadata import version;sys.exit(bool(bad) or version('rapidocr-onnxruntime')!='1.2.3')"
 exit /b %errorlevel%
 
 :try_ffmpeg

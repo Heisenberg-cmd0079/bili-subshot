@@ -24,7 +24,8 @@ import re
 import shutil
 import sys
 import tempfile
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)
@@ -56,6 +57,63 @@ NESTED = ("【示例：某视频的完整标题【第一话】】"
           "https://www.bilibili.com/video/BV1xx411c7mD?vd_source=example")
 NESTED_TITLE = "示例：某视频的完整标题【第一话】"
 NESTED_URL = "https://www.bilibili.com/video/BV1xx411c7mD"
+
+
+def test_download_cache_recovery():
+    print("== download_segment 缓存恢复 ==")
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "cache"
+        work.mkdir()
+        clip = work / "clip.mp4"
+        clip.write_bytes(b"unfinished video")
+        source = Path(tmp) / "source.mp4"
+        writer = sc.cv2.VideoWriter(str(source), sc.cv2.VideoWriter_fourcc(*"mp4v"), 25, (32, 32))
+        if not writer.isOpened():
+            raise RuntimeError("无法创建 MP4 测试视频")
+        writer.write(np.zeros((32, 32, 3), dtype=np.uint8))
+        writer.release()
+
+        process = MagicMock()
+        process.__enter__.return_value = process
+        process.stdout = []
+        download_is_playable = False
+
+        def fake_download(cmd, **kwargs):
+            path = Path(cmd[cmd.index("-o") + 1])
+            eq("下载时已存在的缓存没有被直接写入", path != clip, True)
+            if download_is_playable:
+                shutil.copyfile(source, path)
+            else:
+                path.write_bytes(b"partial download")
+            return process
+
+        args = (NESTED_URL, "00:00:00", "00:00:01", str(work))
+        with patch.object(sc, "_find_ffmpeg", return_value=None), \
+                patch.object(sc.subprocess, "Popen", side_effect=fake_download) as popen:
+            process.wait.return_value = 1
+            try:
+                sc.download_segment(*args, log=lambda _: None)
+            except RuntimeError as exc:
+                eq("重下失败显示下载原因", "视频下载失败" in str(exc), True)
+            else:
+                eq("坏缓存触发重新下载", False, True)
+            eq("重下失败不会发布半成品", clip.read_bytes(), b"unfinished video")
+            eq("重下失败会清理暂存文件", list(work.iterdir()), [clip])
+
+            process.wait.return_value = 0
+            try:
+                sc.download_segment(*args, log=lambda _: None)
+            except RuntimeError as exc:
+                eq("拒绝下载成功但无法解码的片段", "无法解码" in str(exc), True)
+            else:
+                eq("拒绝下载成功但无法解码的片段", False, True)
+            eq("无法解码的片段不会发布到缓存", clip.read_bytes(), b"unfinished video")
+
+            download_is_playable = True
+            eq("重新下载返回原有缓存路径", sc.download_segment(*args, log=lambda _: None), str(clip))
+            eq("修复后的缓存可解码首帧", sc.grab_frame(str(clip), 0) is not None, True)
+            sc.download_segment(*args, log=lambda _: None)
+            eq("有效缓存直接复用", popen.call_count, 3)
 
 
 def test_parse_link_input():
@@ -249,15 +307,18 @@ def test_outline_propagation():
             region = sc.detect_subtitle_region("memory-only", log=lambda *_: None)
             eq("自动检测保存无描边策略", region["outline"], "none")
             detection_calls = len(masks.call_args_list)
-            frames, times, crop = sc.extract_subtitle_frames(
-                "memory-only", region["text_y1"], region["text_y2"],
-                crop_y1=region["y1"], crop_y2=region["y2"], outline=region["outline"],
-                crop_horizontal=True, log=lambda *_: None)
+            # 此测试只画了一个矩形，模拟它的识别结果以单独验证裁切策略。
+            with patch.object(sc, "read_caption", return_value=("字", .99)):
+                frames, times, crop = sc.extract_subtitle_frames(
+                    "memory-only", region["text_y1"], region["text_y2"],
+                    crop_y1=region["y1"], crop_y2=region["y2"], outline=region["outline"],
+                    crop_horizontal=True, log=lambda *_: None)
         eq("两轮抽帧均完成并保留字幕", (len(frames), len(times)), (1, 1))
         eq("两轮抽帧同宽裁切", frames[0].width, crop[2] - crop[0])
         # 最后一次检测调用之后的所有掩码调用均属于两轮抽帧。
         extract_calls = masks.call_args_list[detection_calls:]
-        eq("抽帧含两轮掩码计算", len(extract_calls) > 8, True)
+        # 2 秒片段有 7 个采样点，第二轮只取回被选中的 1 帧。
+        eq("横向裁切采样和代表帧各计算一次掩码", len(extract_calls), 7 + len(frames))
         eq("两轮掩码沿用无描边策略", all(c.kwargs.get("outline") == "none" for c in extract_calls), True)
         eq("两轮掩码保持字形过滤", all(c.kwargs.get("glyph_filter") is True for c in extract_calls), True)
         info = dict(height=120, width=300, fps=25.0, duration=2.0)
@@ -450,6 +511,7 @@ def test_gui():
 
 if __name__ == "__main__":
     test_parse_link_input()
+    test_download_cache_recovery()
     test_build_output_path()
     test_stitch_contract()
     test_text_mask_modes()

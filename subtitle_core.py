@@ -9,16 +9,14 @@ B站台词拼接核心模块
 流水线：
     1. 下载指定时间段的视频片段（yt-dlp，带缓存）
     2. 自动识别硬字幕所在的水平条带（多帧行覆盖度统计，不靠单帧猜测）
-    3. 高频采样 + 文字掩码去重（只比字幕条带内的白色字形，忽略游戏/画面变化）
+    3. 高频采样 + 本地 OCR 文字去重
     4. 垂直拼接导出
 
 设计要点（针对旧版“有概率截断字幕 / 需要自己调边距 / 重复帧”的问题）：
     * 字幕区域用「多帧统计」而不是「单帧 Otsu 二值化」，不会因为某一帧的
       亮色背景把文字范围推断到画面底部而切掉字幕。
     * 裁切范围 = 检测到的文字行 ± 自适应留白，留白按文字高度推算，无需手填。
-    * 去重在「白色字形掩码」上做（IoU + 包含度），只对字幕文字敏感，
-      画面本身的动画不会再把重复台词漏过去。
-    * 每组字幕挑选“字形像素最多”的那一帧，避开淡入淡出/半透明帧。
+    * 去重只比较字幕文字，选取识别置信度最高的原始帧。
 """
 
 from __future__ import annotations
@@ -27,13 +25,17 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
 import urllib.request
+
+from subtitle_ocr import read_caption
 
 import cv2
 import numpy as np
@@ -50,10 +52,7 @@ CACHE_ROOT = os.path.join(tempfile.gettempdir(), "zimupinjie")
 SEARCH_BOTTOM_RATIO = 0.55      # 在画面下方 55% 内搜索字幕
 DETECT_SAMPLE_COUNT = 60        # 区域识别用的采样帧数
 DENSE_STEP = 0.25               # 抽帧间隔（秒）
-SIM_IOU = 0.50                  # 判定“同一句字幕”的 IoU 阈值（净化字形后实测同句 >=0.73、异句 <=0.10）
-SIM_CONTAIN = 0.82              # 判定“同一句字幕”的包含度阈值（实测同句 >=0.85、异句 <=0.20）
-REPEAT_GAP = 2.5                # 两句字幕之间的空隙小于此时长且字形相同 → 视为同一句
-GAP_TOL = 1.0                   # 字幕短暂消失（闪烁 / 转场）的容忍时长（秒）
+REPEAT_GAP = 2.5                # 同一文字允许的最大采样间隔（秒）
 
 WHITE_V = 185                   # 白色文字：亮度阈值
 WHITE_S = 90                    # 白色文字：饱和度上限
@@ -453,14 +452,52 @@ def _find_ffmpeg(log=None):
     return None
 
 
+def _ffmpeg_tls_args(staging_dir):
+    """让 FFmpeg 使用 Python 可访问的系统信任证书。"""
+    ca_file = ssl.get_default_verify_paths().cafile
+    if ca_file is None:
+        certs = ssl.create_default_context().get_ca_certs(binary_form=True)
+        if not certs:
+            return []
+        ca_file = os.path.join(staging_dir, "ca.pem")
+        with open(ca_file, "w", encoding="ascii") as f:
+            f.writelines(ssl.DER_cert_to_PEM_cert(cert) for cert in certs)
+    args = ["-tls_verify", "1", "-ca_file", ca_file]
+    return ["--downloader-args", "ffmpeg_i:" + shlex.join(args)]
+
+
+def _can_decode_video(path):
+    if not os.path.isfile(path):
+        return False
+    cap = cv2.VideoCapture(path)
+    try:
+        return cap.isOpened() and cap.read()[0]
+    finally:
+        cap.release()
+
+
 def download_segment(url, start_time, end_time, work_dir, log=print, cookies_browser="无"):
-    """下载 [start, end] 片段，返回视频文件路径（已存在则直接复用）。"""
+    """下载 [start, end] 片段，仅复用或发布能解码的缓存。"""
     os.makedirs(work_dir, exist_ok=True)
     video_path = os.path.join(work_dir, "clip.mp4")
-    if os.path.exists(video_path) and os.path.getsize(video_path) > 0:
+    if _can_decode_video(video_path):
         log("√ 复用已下载的视频片段（如需重下请点「清理缓存」）")
         return video_path
+    if os.path.isfile(video_path):
+        log("! 缓存片段无法解码，正在重新下载")
 
+    with tempfile.TemporaryDirectory(prefix="download-", dir=os.path.abspath(work_dir)) as staging_dir:
+        staged = os.path.join(staging_dir, "clip.mp4")
+        _download_segment_to(url, start_time, end_time, staged, log, cookies_browser)
+        if not _can_decode_video(staged):
+            raise RuntimeError("下载的视频片段无法解码，请检查时间区间后重试")
+        os.replace(staged, video_path)
+
+    log(f"√ 片段下载完成：{os.path.basename(video_path)}")
+    return video_path
+
+
+def _download_segment_to(url, start_time, end_time, video_path, log, cookies_browser):
     log("· 正在解析 B 站视频并截取片段，请稍候…")
     cmd = [
         sys.executable, "-m", "yt_dlp",
@@ -476,33 +513,31 @@ def download_segment(url, start_time, end_time, work_dir, log=print, cookies_bro
     ffmpeg_exe = _find_ffmpeg(log=log)
     if ffmpeg_exe:
         cmd += ["--ffmpeg-location", ffmpeg_exe]
+        cmd += _ffmpeg_tls_args(os.path.dirname(video_path))
     else:
         log("! 没找到 ffmpeg：下载切片会失败。装一个（Windows 用 winget install ffmpeg），"
             "或 pip install imageio-ffmpeg 让它随包提供")
     cmd.append(url)
 
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace", **_no_window_kwargs()
-    )
-    tail = []
-    for line in proc.stdout:
-        line = line.rstrip()
-        if not line:
-            continue
-        tail.append(line)
-        if len(tail) > 6:
-            tail.pop(0)
-        # 只把有意义的进度行刷到日志
-        if any(k in line for k in ("[download]", "已下载", "%", "ERROR", "错误", "Merging", "ffmpeg")):
-            log("   " + line)
-    proc.wait()
-    if proc.returncode != 0 or not os.path.exists(video_path):
-        detail = "\n".join(tail[-4:]) or "未知错误"
-        raise RuntimeError(f"视频下载失败（yt-dlp 退出码 {proc.returncode}）：\n{detail}")
-
-    log(f"√ 片段下载完成：{os.path.basename(video_path)}")
-    return video_path
+    ) as proc:
+        tail = []
+        for line in proc.stdout:
+            line = line.rstrip()
+            if not line:
+                continue
+            tail.append(line)
+            if len(tail) > 4:
+                tail.pop(0)
+            # 只把有意义的进度行刷到日志
+            if any(k in line for k in ("[download]", "已下载", "%", "ERROR", "错误", "Merging", "ffmpeg")):
+                log("   " + line)
+        return_code = proc.wait()
+    if return_code != 0 or not os.path.isfile(video_path):
+        detail = "\n".join(tail) or "未知错误"
+        raise RuntimeError(f"视频下载失败（yt-dlp 退出码 {return_code}）：\n{detail}")
 
 
 # --------------------------------------------------------------------------
@@ -715,76 +750,20 @@ def grab_frame(video_path, t, y1=None, y2=None, x1=None, x2=None):
 # 3. 抽帧 + 去重
 # --------------------------------------------------------------------------
 
-def _same_text(m1, m2, iou_thr=SIM_IOU, cont_thr=SIM_CONTAIN):
-    c1, c2 = int(m1.sum()), int(m2.sum())
-    if c1 == 0 or c2 == 0:
-        return False
-    inter = int(np.logical_and(m1, m2).sum())
-    if inter == 0:
-        return False
-    iou = inter / (c1 + c2 - inter)
-    contain = inter / min(c1, c2)
-    return iou >= iou_thr or contain >= cont_thr
-
-
-def _comparison_mask(roi_bgr, glyph_mask):
-    """去重比较保留白字主体，不再仅保留靠近黑描边的碎片。
-
-    区域检测、无字幕判断、代表帧评分仍使用原有字形掩码。比较掩码
-    采用更严格的白色阈值，避免灰色背景与白字连接；低亮度字幕回退。
-    """
-    if not glyph_mask.any():
-        return glyph_mask
-    hsv = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2HSV)
-    white = (hsv[:, :, 2] > 220) & (hsv[:, :, 1] < 45)
-    if int(white.sum()) < 60 or _glyph_count(white) == 0:
-        return glyph_mask
-    return white
-
-
-def _same_subtitle(m1, m2):
-    """整体相似之外检查局部字形，防止长句只变一个字仍被包含度合并。
-
-    局部用包含度容忍亮背景中额外的白像素；滑动窗口约一个字宽，
-    空白及稀疏噪点不参与。不同台词必须同时通过整体和局部比较。
-    """
-    if not _same_text(m1, m2):
-        return False
-    width = max(12, m1.shape[0])
-    # 大片浅色背景会跨过字间空白，不能把其运动当成字形变化。
-    # 仅在双方都可靠的像素区域检查局部差异；保留原始掩码做整体比较，
-    # 防止白字与亮背景连接后被连通块过滤整字删除。
-    limits = (max(3, width // 8), width, 2, max(40, int(width * 2.6)),
-              max(8, int(width * width * 0.01)))
-    clean1, clean2 = _filter_glyphs(m1, limits), _filter_glyphs(m2, limits)
-    reliable = ~(m1 & ~clean1) & ~(m2 & ~clean2)
-    local1, local2 = m1 & reliable, m2 & reliable
-    stride = max(1, width // 2)
-    min_px = max(12, int(width * width * 0.032))
-    for x in range(0, m1.shape[1], stride):
-        a, b = m1[:, x:x + width], m2[:, x:x + width]
-        count = min(int(a.sum()), int(b.sum()))
-        if count < min_px or int(np.logical_and(a, b).sum()) / count >= 0.84:
+def _group_captions(samples):
+    """仅依赖时间、OCR 文字和置信度。中间出现别句后，同句再次出现也保留。"""
+    groups = []
+    for t, text, confidence in samples:
+        if not text:
             continue
-        a, b = local1[:, x:x + width], local2[:, x:x + width]
-        count = min(int(a.sum()), int(b.sum()))
-        if count >= min_px and int(np.logical_and(a, b).sum()) / count < 0.84:
-            return False
-    return True
-
-
-def _glyph_count(mask):
-    """
-    统计掩码里“像文字”的连通块数量（一整块 UI 亮条/图标的块会被 ww 上限挡掉）。
-    真正的字幕行至少有一个这种小字块。
-    """
-    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
-    count = 0
-    for i in range(1, n):
-        _x, _y, ww, hh, area = stats[i]
-        if 10 <= hh <= 90 and 4 <= ww <= 110 and area >= 40 and area / float(ww * hh) > 0.12:
-            count += 1
-    return count
+        if groups and groups[-1]["text"] == text and t - groups[-1]["end"] <= REPEAT_GAP:
+            group = groups[-1]
+            group["end"] = t
+            if confidence > group["confidence"]:
+                group.update(best_t=t, confidence=confidence)
+        else:
+            groups.append(dict(text=text, end=t, best_t=t, confidence=confidence))
+    return groups
 
 
 def _detect_text_xrange(recs, min_px, w):
@@ -847,8 +826,8 @@ def extract_subtitle_frames(video_path, band_y1, band_y2, crop_y1=None, crop_y2=
                             log=print, step=DENSE_STEP, crop_horizontal=False,
                             allow_expand=True, outline="dark"):
     """
-    高频采样 → 只比较字幕文字行内的白色字形掩码 → 按“一句字幕”分组 →
-    每组取最完整的一帧 → 再按所有保留帧的实际文字行范围确定最终裁切（保证不截断）。
+    高频采样 → 本地识别字幕文字 → 按“一句字幕”分组 →
+    每组取识别置信度最高的一帧 → 再按所有保留帧的实际文字行范围确定最终裁切（保证不截断）。
 
     band_y1/band_y2 : 检测到的“文字行”范围（用于比较与去重）
     crop_y1/crop_y2 : 最终显示的裁切范围；缺省 = 文字行 ± 按字高推算的留白
@@ -886,143 +865,54 @@ def extract_subtitle_frames(video_path, band_y1, band_y2, crop_y1=None, crop_y2=
     times = np.arange(0.15, max(0.3, dur - 0.1), step)
     log(f"· 正在抽帧分析（每 {step}s 一帧，共约 {len(times)} 帧）…")
 
-    recs = []      # (t, 字形像素数, packbits 掩码, 掩码形状)；掩码只取“文字带”内的行
-    range_recs = []  # 横向裁切仍使用原有过滤后的字形，不受比较掩码中的背景白色影响
-    for t, frame in _sample_frames(cap, fps, times):
-        roi = frame[gy1:gy2]
-        glyphs = text_mask(roi, limits=limits, outline=outline, glyph_filter=True)
-        m = _comparison_mask(roi[b0:b1], glyphs[b0:b1])
-        recs.append((float(t), int(glyphs[b0:b1].sum()), np.packbits(m, axis=1), m.shape))
-        if crop_horizontal:
-            glyph_band = glyphs[b0:b1]
-            range_recs.append((float(t), int(glyph_band.sum()),
-                               np.packbits(glyph_band, axis=1), glyph_band.shape))
-    cap.release()
-    if not recs:
+    samples, range_recs = [], []
+    previous = None
+    log("· 正在本地识别字幕，按文字去重…")
+    try:
+        for t, frame in _sample_frames(cap, fps, times):
+            # 先去掉彩色标记和暗背景，再在字幕区域内定位文字框。
+            region = frame[crop_y1:crop_y2]
+            hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+            white = cv2.inRange(hsv, (0, 0, WHITE_V + 1), (180, WHITE_S - 1, 255))
+            # 笔画外保留一个像素的抗锯齿边缘，避免细笔画断裂。
+            strip = cv2.bitwise_and(region, region, mask=cv2.dilate(white, _kernel3()))
+            # 只缓存完全相同的识别输入，缓存命中与否不参与字幕分组。
+            if previous is None or not np.array_equal(previous, strip):
+                text, confidence = read_caption(strip, band_y1-crop_y1, band_y2-crop_y1)
+                previous = strip.copy()
+            samples.append((float(t), text, confidence))
+            if crop_horizontal and text:
+                glyphs = text_mask(frame[gy1:gy2], limits=limits, outline=outline,
+                                   glyph_filter=True)[b0:b1]
+                range_recs.append((float(t), int(glyphs.sum()), np.packbits(glyphs, axis=1), glyphs.shape))
+    finally:
+        cap.release()
+    if not samples:
         raise RuntimeError("未能从视频中抽取到任何画面")
-
-    counts = np.array([r[1] for r in recs], dtype=np.float32)
-    ref = float(np.percentile(counts, 90))
-    min_px = max(120, int(0.12 * ref))         # 低于此字形像素数视为“这一帧没有字幕”
-
-    # 横向文字范围（仅在需要横向裁切时使用；去重比较用整行，实测更稳）
-    xa, xb = _detect_text_xrange(range_recs, min_px, w)
-    if crop_horizontal and xb - xa < w * 0.98:
-        log(f"· 字幕横向范围 x = {xa} ~ {xb}")
-
-    # ---- 按“同一句字幕”分组 ----
-    # 旧版只拿“上一帧”比一次，字幕淡入淡出/短暂消失/画面闪一下就会把同一句拆成好几句，
-    # 输出里就出现了整段重复。这里改为：与组内最近几帧比较（容忍逐字出现与抖动），
-    # 并且短暂空窗不立刻断组。
-    groups, cur, lookback = [], None, []
-    holes = 0                                     # 当前组之后连续“没有字幕”的帧数
-    for t, cnt, packed, shape in recs:
-        m = np.unpackbits(packed, axis=1)[:, :shape[1]].astype(bool)
-        if cnt < min_px:
-            if cur is not None:
-                cur["t1"] = t
-                holes += 1
-                if holes * step > GAP_TOL:
-                    groups.append(cur)
-                    cur, lookback = None, []
-            continue
-        if cur is None:
-            cur = dict(t0=t, t1=t, best_t=t, best_cnt=cnt, mask=m.copy())
-            lookback, holes = [m.copy()], 0
-            continue
-        if any(_same_subtitle(prev, m) for prev in lookback[-3:]):
-            cur["t1"] = t
-            holes = 0
-            if cnt > cur["best_cnt"]:
-                cur.update(best_t=t, best_cnt=cnt, mask=m.copy())
-            lookback.append(m.copy())
-            if len(lookback) > 4:
-                lookback.pop(0)
-        else:
-            groups.append(cur)
-            cur = dict(t0=t, t1=t, best_t=t, best_cnt=cnt, mask=m.copy())
-            lookback, holes = [m.copy()], 0
-    if cur is not None:
-        groups.append(cur)
-
-    # ---- 合并“同一句字幕被短暂打断 / 位移”造成的多个分组 ----
-    merged = []
-    for g in groups:
-        if merged and _same_subtitle(merged[-1]["mask"], g["mask"]) \
-                and g["t0"] - merged[-1]["t1"] <= REPEAT_GAP:
-            merged[-1]["t1"] = g["t1"]
-            if g["best_cnt"] > merged[-1]["best_cnt"]:
-                merged[-1].update(best_t=g["best_t"], best_cnt=g["best_cnt"], mask=g["mask"])
-            continue
-        merged.append(g)
-
-    log(f"· 去重完成：{len(recs)} 帧 → {len(merged)} 句不同字幕")
-
-    # ---- 丢掉“不像台词”的分组（整块 UI 亮条 / 几乎空白） ----
-    if merged:
-        med_cnt = float(np.median([g["best_cnt"] for g in merged]))
-        keep = []
-        for g in merged:
-            if _glyph_count(g["mask"]) == 0 or g["best_cnt"] < max(60, 0.05 * med_cnt):
-                log(f"· 已忽略 1 处非字幕画面（t≈{g['best_t']:.1f}s）")
-                continue
-            keep.append(g)
-        merged = keep
-
+    merged = _group_captions(samples)
     if not merged:
-        raise RuntimeError("去重后没有剩余字幕帧，请先确认时间区间和字幕区域；"
-                           "低对比白字无描边 / 彩色字幕可能暂不支持，请换用白字黑边字幕素材")
+        raise RuntimeError("未识别到字幕文字，请检查时间区间和字幕区域")
+    log(f"· 文字去重完成：{len(samples)} 帧 → {len(merged)} 条字幕")
 
-    # ---- 单次顺序解码：每组在其代表时间附近挑字形最完整的一帧 ----
-    # 分析区域 gy1/gy2 已在前面按「字幕带 + 裁切范围」确定，这里不再重新缩小
-    wanted = []            # (group_index, 起帧, 止帧)
-    for i, g in enumerate(merged):
-        f0 = int(round(max(0.0, g["best_t"] - 0.08) * fps))
-        f1 = int(round((g["best_t"] + 0.08) * fps))
-        wanted.append((i, f0, f1))
-    best = [None] * len(merged)                 # dict(cnt, roi, top, bot, t)
-    fallback = [None] * len(merged)             # 兜底：不校验文字一致性
+    xa, xb = 0, w
+    if range_recs:
+        ref = np.percentile([r[1] for r in range_recs], 90)
+        xa, xb = _detect_text_xrange(range_recs, max(120, .12 * ref), w)
 
+    # 精确取回 OCR 读过的原帧，避免在切句处选到旁边的画面。
+    targets = [g["best_t"] for g in merged]
     cap = cv2.VideoCapture(video_path)
-    idx, wi = 0, 0
-    while wi < len(wanted):
-        gi, f0, f1 = wanted[wi]
-        if idx > f1:
-            wi += 1
-            continue
-        if not cap.grab():
-            break
-        if idx >= f0:
-            ok, frame = cap.retrieve()
-            if ok:
-                g = merged[gi]
-                roi = frame[gy1:gy2].copy()
-                mfull = text_mask(roi, limits=limits, outline=outline, glyph_filter=True)
-                m = _comparison_mask(roi[b0:b1], mfull[b0:b1])  # 只看文字行
-                dens = mfull.sum(axis=1).astype(np.float32)  # 行像素量（用于向上/下生长）
-                cnt = int(mfull[b0:b1].sum())
-                cand = dict(cnt=cnt, roi=roi, top=None, bot=None, t=idx / fps, mask=m)
-                # 必须和该组的代表文字一致，避免把上一句的帧当成这一句
-                if _same_subtitle(g["mask"], m):
-                    rec = best[gi]
-                    if rec is None or cnt > rec["cnt"]:
-                        top, bot = _grow_text_rows(dens, b0, b1)
-                        cand["top"], cand["bot"] = top, bot
-                        best[gi] = cand
-                rec = fallback[gi]
-                if rec is None or cnt > rec["cnt"]:
-                    top, bot = _grow_text_rows(dens, b0, b1)
-                    cand["top"], cand["bot"] = top, bot
-                    fallback[gi] = cand
-        idx += 1
-    cap.release()
-
-    for i in range(len(merged)):
-        if best[i] is None:
-            best[i] = fallback[i]
-    ok_recs = [r for r in best if r is not None]
-    if not ok_recs:
-        raise RuntimeError("未能取到任何字幕帧，请检查时间区间或字幕区域")
+    ok_recs = []
+    try:
+        for t, frame in _sample_frames(cap, fps, targets):
+            roi = frame[gy1:gy2].copy()
+            glyphs = text_mask(roi, limits=limits, outline=outline, glyph_filter=True)
+            top, bot = _grow_text_rows(glyphs.sum(axis=1), b0, b1)
+            ok_recs.append(dict(roi=roi, top=top, bot=bot, t=t))
+    finally:
+        cap.release()
+    if len(ok_recs) != len(merged):
+        raise RuntimeError("部分字幕帧读取失败，请检查视频是否完整")
 
     # ---- 最终裁切：以检测到的文字行为准，并按所有保留帧的真实文字边缘兜底 ----
     top = min(r["top"] for r in ok_recs)
@@ -1051,10 +941,7 @@ def extract_subtitle_frames(video_path, band_y1, band_y2, crop_y1=None, crop_y2=
         log(f"! 裁切范围超出分析区域，已收敛为 {s1} ~ {s2}")
 
     frames, kept_times = [], []
-    for i, g in enumerate(merged):
-        r = best[i]
-        if r is None:
-            continue
+    for r in ok_recs:
         sub = r["roi"][s1:s2, cx1:cx2]
         frames.append(Image.fromarray(cv2.cvtColor(sub, cv2.COLOR_BGR2RGB)))
         kept_times.append(round(r["t"], 2))
